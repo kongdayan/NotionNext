@@ -60,10 +60,7 @@ describe('NotionEmbed HTML artifact auto height', () => {
     const srcDoc = frame.getAttribute('srcdoc')
 
     expect(wrapper).toHaveStyle('height: 160px')
-    expect(frame).toHaveAttribute(
-      'sandbox',
-      'allow-scripts allow-forms allow-popups'
-    )
+    expect(frame).toHaveAttribute('sandbox', 'allow-scripts')
     expect(srcDoc).toContain('<p>Quote</p>')
     expect(srcDoc).toContain('data-notion-next-auto-height')
     expect(srcDoc).toContain(HTML_ARTIFACT_RESIZE_MESSAGE)

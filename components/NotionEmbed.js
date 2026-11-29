@@ -213,15 +213,12 @@ const NotionEmbed = ({ block }) => {
           srcDoc={resizableSrcDoc}
           title={title}
           frameBorder='0'
+          referrerPolicy={isHtmlArtifact ? 'no-referrer' : undefined}
           loading='lazy'
           scrolling='auto'
           onLoad={requestHtmlArtifactHeight}
           allowFullScreen={!isHtmlArtifact}
-          sandbox={
-            isHtmlArtifact
-              ? 'allow-scripts allow-forms allow-popups'
-              : undefined
-          }
+          sandbox={isHtmlArtifact ? 'allow-scripts' : undefined}
         />
       </div>
     </figure>

@@ -1,14 +1,29 @@
-jest.mock('@/lib/db/notion/getNotionAPI', () => ({}))
+jest.mock('@/lib/db/notion/getNotionAPI', () => ({
+  getSignedFileUrls: jest.fn()
+}))
 jest.mock('p-limit', () => () => fn => fn())
+jest.mock('@/lib/cache/cache_manager', () => ({
+  getOrSetDataWithCache: jest.fn(),
+  getDataFromCache: jest.fn(),
+  setDataToCache: jest.fn()
+}))
 jest.mock('notion-utils', () => ({
   getBlockValue: jest.fn(entry => entry?.value?.value || entry?.value || entry)
 }))
 
 import {
   formatNotionBlock,
+  fetchNotionPageBlocks,
+  addHtmlArtifactSignedUrls,
+  normalizeHtmlArtifactBlock,
   hasExpiredSignedUrls,
   preferStablePdfSignedUrls
 } from '@/lib/db/notion/getPostBlocks'
+import notionAPI from '@/lib/db/notion/getNotionAPI'
+import {
+  getOrSetDataWithCache,
+  setDataToCache
+} from '@/lib/cache/cache_manager'
 import {
   isExternalVideoEmbedUrl,
   isAppleMusicEmbedUrl,
@@ -16,6 +31,139 @@ import {
 } from '@/lib/db/notion/normalizeExternalMediaBlock'
 
 describe('formatNotionBlock', () => {
+  it('keeps original synced container and media IDs observed in the live platform probe', () => {
+    const formatted = formatNotionBlock({
+      sync: {
+        value: {
+          id: 'sync',
+          type: 'transclusion_container',
+          content: ['image']
+        }
+      },
+      image: {
+        value: {
+          id: 'image',
+          type: 'image',
+          parent_id: 'sync',
+          properties: { source: [['attachment:file:chart.svg']] }
+        }
+      }
+    })
+    expect(formatted.sync.value.content).toEqual(['image'])
+    expect(formatted.image.value.id).toBe('image')
+  })
+  it('recognizes uploaded HTML with no embed_variant, as observed in a real API-created page', () => {
+    const value = {
+      type: 'embed',
+      properties: {
+        source: [
+          ['attachment:00000000-0000-4000-8000-000000000001:component.html']
+        ]
+      },
+      format: { block_height: 500 }
+    }
+    normalizeHtmlArtifactBlock(value)
+    expect(value.format.embed_variant).toBe('html_artifact')
+    const external = {
+      type: 'embed',
+      properties: { source: [['https://example.com/component.html']] }
+    }
+    normalizeHtmlArtifactBlock(external)
+    expect(external.format).toBeUndefined()
+    for (const url of [
+      'https://evil.example/?attachment:widget.html',
+      'https://prod-files-secure.s3.evil.example/widget.html',
+      'https://notion.so/signed/https%3A%2F%2Fexample.com%2Fwidget.html'
+    ]) {
+      const lookalike = { type: 'embed', properties: { source: [[url]] } }
+      normalizeHtmlArtifactBlock(lookalike)
+      expect(lookalike.format).toBeUndefined()
+    }
+  })
+  it('does not treat unsigned URLs as expired timestamps', () => {
+    expect(
+      hasExpiredSignedUrls({
+        signed_urls: { image: 'https://example.com/image.png' }
+      })
+    ).toBe(false)
+  })
+
+  it('detects expiring HTML file embeds outside signed_urls', () => {
+    expect(
+      hasExpiredSignedUrls({
+        block: {
+          html: {
+            value: {
+              id: 'html',
+              type: 'embed',
+              format: { embed_variant: 'html_artifact' },
+              properties: {
+                source: [
+                  ['https://file.notion.so/f/file.html?expirationTimestamp=1']
+                ]
+              }
+            }
+          }
+        }
+      })
+    ).toBe(true)
+  })
+
+  it('fetches HTML content even when the client already supplied a signed URL', async () => {
+    const previousFetch = global.fetch
+    const previousTimeout = Object.getOwnPropertyDescriptor(
+      AbortSignal,
+      'timeout'
+    )
+    AbortSignal.timeout = () => new AbortController().signal
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      headers: { get: () => null },
+      text: () => Promise.resolve('<html>saved HTML</html>')
+    })
+    notionAPI.getSignedFileUrls.mockResolvedValue({
+      signedUrls: [
+        'https://file.notion.so/f/fresh.html?expirationTimestamp=9999999999999'
+      ]
+    })
+    const recordMap = {
+      signed_urls: { html: 'https://file.notion.so/f/old.html' },
+      block: {
+        html: {
+          value: {
+            id: 'html',
+            type: 'embed',
+            format: { embed_variant: 'html_artifact' },
+            properties: { source: [['attachment:file:component.html']] }
+          }
+        }
+      }
+    }
+    try {
+      await addHtmlArtifactSignedUrls(recordMap)
+      expect(recordMap.block.html.value.format.html_artifact_content).toBe(
+        '<html>saved HTML</html>'
+      )
+      // A persisted entry from an older deploy has no variant/content, while
+      // its page edit timestamp has not changed. It must also be repaired.
+      delete recordMap.block.html.value.format
+      getOrSetDataWithCache.mockResolvedValue(recordMap)
+      await fetchNotionPageBlocks('cached-page')
+      expect(recordMap.block.html.value.format.html_artifact_content).toBe(
+        '<html>saved HTML</html>'
+      )
+      expect(setDataToCache).toHaveBeenCalledWith(
+        'page_block_cached-page',
+        recordMap,
+        null
+      )
+    } finally {
+      global.fetch = previousFetch
+      if (previousTimeout)
+        Object.defineProperty(AbortSignal, 'timeout', previousTimeout)
+      else delete AbortSignal.timeout
+    }
+  })
   it('detects Apple Music single-track embed URLs', () => {
     expect(
       isAppleMusicEmbedUrl(
@@ -34,9 +182,7 @@ describe('formatNotionBlock', () => {
     const blockValue = {
       type: 'video',
       properties: {
-        source: [
-          ['https://embed.music.apple.com/us/song/neon-blue/324357768']
-        ]
+        source: [['https://embed.music.apple.com/us/song/neon-blue/324357768']]
       }
     }
 
@@ -81,9 +227,11 @@ describe('formatNotionBlock', () => {
           id: 'apple-music-song',
           type: 'video',
           properties: {
-            source: [[
-              'https://embed.music.apple.com/us/song/never-gonna-give-you-up/1559523357?i=1559523359'
-            ]]
+            source: [
+              [
+                'https://embed.music.apple.com/us/song/never-gonna-give-you-up/1559523357?i=1559523359'
+              ]
+            ]
           }
         }
       }
@@ -99,9 +247,11 @@ describe('formatNotionBlock', () => {
           id: 'external-player',
           type: 'video',
           properties: {
-            source: [[
-              'https://www.happinessrailway.com/dplayer.htm?n=https%3A%2F%2Fvip.lz-cdn16.com%2F20230312%2F12364_a86fbcc4%2Findex.m3u8'
-            ]]
+            source: [
+              [
+                'https://www.happinessrailway.com/dplayer.htm?n=https%3A%2F%2Fvip.lz-cdn16.com%2F20230312%2F12364_a86fbcc4%2Findex.m3u8'
+              ]
+            ]
           }
         }
       }
@@ -256,9 +406,11 @@ describe('formatNotionBlock', () => {
           id: 'pdf-block',
           type: 'pdf',
           properties: {
-            source: [[
-              'https://prod-files-secure.s3.us-west-2.amazonaws.com/space/file.pdf'
-            ]]
+            source: [
+              [
+                'https://prod-files-secure.s3.us-west-2.amazonaws.com/space/file.pdf'
+              ]
+            ]
           }
         }
       }
@@ -307,7 +459,11 @@ describe('formatNotionBlock', () => {
             id: 'pdf',
             type: 'pdf',
             properties: {
-              source: [['https://prod-files-secure.s3.us-west-2.amazonaws.com/file.pdf']]
+              source: [
+                [
+                  'https://prod-files-secure.s3.us-west-2.amazonaws.com/file.pdf'
+                ]
+              ]
             }
           }
         }

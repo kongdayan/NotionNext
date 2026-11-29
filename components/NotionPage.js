@@ -1,6 +1,7 @@
 import { siteConfig } from '@/lib/config'
 import { compressImage, mapImgUrl } from '@/lib/db/notion/mapImage'
 import NotionEmbed from '@/components/NotionEmbed'
+import NotionCode from '@/components/NotionCode'
 import NotionLink from '@/components/NotionLink'
 import { isBrowser, loadExternalResource } from '@/lib/utils'
 import mediumZoom from '@fisch0920/medium-zoom'
@@ -120,7 +121,7 @@ const NotionPage = ({ post, className }) => {
         mapPageUrl={mapPageUrl}
         mapImageUrl={mapImgUrl}
         components={{
-          Code,
+          Code: NotionCode,
           Collection,
           Embed: NotionEmbed,
           Equation,
@@ -231,15 +232,6 @@ function getMediumZoomMargin() {
     return 72
   }
 }
-
-// 代码
-const Code = dynamic(
-  () =>
-    import('react-notion-x/build/third-party/code').then(m => {
-      return m.Code
-    }),
-  { ssr: false }
-)
 
 // 公式
 const Equation = dynamic(
